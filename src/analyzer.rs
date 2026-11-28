@@ -29,6 +29,9 @@ mod middleware_resolution_tests;
 mod policy_drift;
 #[cfg(test)]
 mod policy_drift_tests;
+mod axum;
+#[cfg(test)]
+mod axum_tests;
 mod registration;
 #[cfg(test)]
 mod registration_security_tests;
@@ -1549,13 +1552,13 @@ impl HandlerIndex {
         }
         let Expr::Call(call) = root else { return false };
         let Expr::Path(func) = &*call.func else { return false };
-        if func.path.segments.len() < 2 {
-            return false;
-        }
-        let mut type_path = func.path.clone();
-        type_path.segments.pop();
-        type_path.segments.pop_punct();
         let context = (crate_key.to_path_buf(), module.to_vec());
+        // `Extension(state)` is itself the imported item; `TraceLayer::new()` is a constructor of one.
+        let mut type_path = func.path.clone();
+        if type_path.segments.len() >= 2 {
+            type_path.segments.pop();
+            type_path.segments.pop_punct();
+        }
         security::external_path(self, &context, &type_path, 0)
             .is_some_and(|resolved| security::EXTERNAL_NONSECURITY_MIDDLEWARE.contains(&resolved.as_str()))
     }
@@ -3477,6 +3480,9 @@ pub fn analyze_repository(root: &Path) -> Result<Report> {
     index.attach_diesel_tables();
     let mut mounted_routes = Vec::new();
     for (_, file_path, syntax) in &parsed_files {
+        if axum::is_axum_only(syntax) {
+            continue;
+        }
         let mut visitor = RouteVisitor::new(file_path.clone(), &index);
         visitor.conservative_security = true;
         visitor.visit_file(syntax);
@@ -3491,6 +3497,11 @@ pub fn analyze_repository(root: &Path) -> Result<Report> {
         &index,
     ));
     registration::merge_mounts(&mut routes, mounted_routes);
+    // Axum routers are values built by builder chains, so they are evaluated separately from Actix
+    // registrations and feed the same route model.
+    let axum = axum::extract(&parsed_files, &index);
+    routes.extend(axum.routes);
+    diagnostics.extend(axum.diagnostics);
     let security_assessments = security::assess(&mut routes, &parsed_files, &index);
     let (candidate_relationships, resource_evidence) =
         policy_drift::discover(root, &routes, &index);
