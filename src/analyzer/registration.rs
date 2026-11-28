@@ -369,3 +369,47 @@ pub(super) fn coverage_diagnostics(routes: &[Route]) -> Vec<Diagnostic> {
         })
         .collect()
 }
+
+/// The out-of-line modules a file declares, each flagged when it is `#[cfg(test)]`, as the paths of
+/// the files that would hold them. Must run before `strip_test_items`, which removes the declarations.
+pub(super) fn module_declarations(path: &Path, items: &[Item]) -> Vec<(bool, PathBuf)> {
+    fn is_cfg_test(attribute: &syn::Attribute) -> bool {
+        attribute.path().is_ident("cfg") && attribute.meta.require_list().is_ok_and(|list| list.tokens.to_string() == "test")
+    }
+    // `main.rs`, `lib.rs` and `mod.rs` own their directory; `a.rs` declares modules in `a/`.
+    let parent = path.parent().unwrap_or(Path::new(""));
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let directory = if ["main", "lib", "mod"].contains(&stem) { parent.to_path_buf() } else { parent.join(stem) };
+    let mut found = Vec::new();
+    for item in items {
+        if let Item::Mod(module) = item {
+            if module.content.is_none() {
+                let test = module.attrs.iter().any(is_cfg_test);
+                for candidate in [directory.join(format!("{}.rs", module.ident)), directory.join(module.ident.to_string()).join("mod.rs")] {
+                    found.push((test, candidate));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Files that are only compiled under `cfg(test)`: out-of-line modules declared as
+/// `#[cfg(test)] mod name;`, and every module those files declare in turn.
+pub(super) fn test_only_files(declarations: &[(PathBuf, Vec<(bool, PathBuf)>)]) -> HashSet<PathBuf> {
+    let mut excluded = HashSet::new();
+    loop {
+        let before = excluded.len();
+        for (path, modules) in declarations {
+            let under_test = excluded.contains(path);
+            for (test, candidate) in modules {
+                if *test || under_test {
+                    excluded.insert(candidate.clone());
+                }
+            }
+        }
+        if excluded.len() == before {
+            return excluded;
+        }
+    }
+}
