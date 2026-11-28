@@ -21,10 +21,40 @@ const NONSECURITY_MIDDLEWARE: [&str; 6] = ["Cors", "Logger", "Compress", "Normal
 /// bare type name, so a custom in-crate `SessionMiddleware` that rejects callers is not swallowed.
 /// `SessionMiddleware`/`IdentityMiddleware` only load session or identity state that handlers
 /// then read, and `TracingLogger` only emits spans; none accepts or rejects a caller itself.
-pub(super) const EXTERNAL_NONSECURITY_MIDDLEWARE: [&str; 3] = [
+pub(super) const EXTERNAL_NONSECURITY_MIDDLEWARE: [&str; 24] = [
     "actix_session::SessionMiddleware",
     "actix_identity::IdentityMiddleware",
     "tracing_actix_web::TracingLogger",
+    // Axum/tower layers that observe, shape or limit a request without deciding who may make it.
+    "axum::Extension",
+    "axum::extract::DefaultBodyLimit",
+    "axum::error_handling::HandleErrorLayer",
+    "tower::timeout::TimeoutLayer",
+    "tower::limit::ConcurrencyLimitLayer",
+    "tower::limit::RateLimitLayer",
+    "tower::load_shed::LoadShedLayer",
+    "tower_http::trace::TraceLayer",
+    "tower_http::cors::CorsLayer",
+    "tower_http::compression::CompressionLayer",
+    "tower_http::timeout::TimeoutLayer",
+    "tower_http::limit::RequestBodyLimitLayer",
+    "tower_http::catch_panic::CatchPanicLayer",
+    "tower_http::request_id::SetRequestIdLayer",
+    "tower_http::request_id::PropagateRequestIdLayer",
+    "tower_http::set_header::SetResponseHeaderLayer",
+    "tower_http::normalize_path::NormalizePathLayer",
+    "tower_http::decompression::RequestDecompressionLayer",
+    "tower_http::sensitive_headers::SetSensitiveRequestHeadersLayer",
+    "tower_sessions::SessionManagerLayer",
+    "tower_http::compression::DecompressionLayer",
+];
+
+/// Library layers whose `bearer(..)`/`basic(..)` constructors answer 401 to a request that lacks the
+/// matching credential, so they gate every route they wrap.
+pub(super) const VERIFIED_AUTHENTICATION_LAYERS: [&str; 3] = [
+    "tower_http::validate_request::ValidateRequestHeaderLayer",
+    "tower_http::auth::RequireAuthorizationLayer",
+    "tower_http::auth::require_authorization::RequireAuthorizationLayer",
 ];
 
 /// Proves that an in-crate middleware service's `call` cannot accept or reject a
@@ -790,10 +820,12 @@ pub(super) enum ExtractorGate {
     Possible(PathBuf, usize),
 }
 
-const UNAUTHORIZED_ERRORS: [&str; 6] = [
+const UNAUTHORIZED_ERRORS: [&str; 7] = [
     "Unauthorized", "Unauthenticated", "NotAuthenticated", "AuthenticationRequired", "ErrorUnauthorized", "ErrorForbidden",
+    // axum::http::StatusCode::UNAUTHORIZED
+    "UNAUTHORIZED",
 ];
-const FORBIDDEN_ERRORS: [&str; 2] = ["Forbidden", "ErrorForbidden"];
+const FORBIDDEN_ERRORS: [&str; 3] = ["Forbidden", "ErrorForbidden", "FORBIDDEN"];
 
 fn mentions_rejection<T: ToTokens>(node: &T) -> bool {
     node.to_token_stream().into_iter().any(|token| {
@@ -868,7 +900,7 @@ fn only_tail_succeeds(block: &Block) -> bool {
 pub(super) fn async_extractor_gate(index: &HandlerIndex, owner: &ModuleKey) -> Option<ExtractorGate> {
     let mut matches = index.pending_impls.iter().filter(|(_, context, item)| {
         let Some((path, _)) = &item.trait_ else { return false };
-        if external_path(index, context, path, 0).as_deref() != Some("actix_web::FromRequest") {
+        if extractor_trait(external_path(index, context, path, 0).as_deref()).is_none() {
             return false;
         }
         let syn::Type::Path(ty) = &*item.self_ty else { return false };
@@ -878,28 +910,36 @@ pub(super) fn async_extractor_gate(index: &HandlerIndex, owner: &ModuleKey) -> O
         };
         index.resolve_module(&context.0, &context.1, &target, 0).as_ref() == Some(owner)
     });
-    let (file, _, item) = matches.next()?;
+    let (file, matched_context, item) = matches.next()?;
     if matches.next().is_some() {
         return None;
     }
+    let (path, _) = item.trait_.as_ref()?;
+    let axum = extractor_trait(external_path(index, &matched_context, path, 0).as_deref())?;
     let method = item.items.iter().find_map(|member| match member {
-        syn::ImplItem::Fn(m) if m.sig.ident == "from_request" => Some(m),
+        syn::ImplItem::Fn(m) if m.sig.ident == "from_request" || (axum && m.sig.ident == "from_request_parts") => Some(m),
         _ => None,
     })?;
     let line = method.sig.ident.span().start().line;
-    // Leading statements may only bind values; the future is the tail `Box::pin(async move { .. })`.
-    let (tail, leading) = method.block.stmts.split_last()?;
-    if !leading.iter().all(|s| matches!(s, Stmt::Local(_))) {
-        return None;
-    }
-    let Stmt::Expr(Expr::Call(pin), None) = tail else { return None };
-    let Expr::Path(func) = &*pin.func else { return None };
-    let names: Vec<_> = func.path.segments.iter().map(|s| s.ident.to_string()).collect();
-    if names.last().map(String::as_str) != Some("pin") {
-        return None;
-    }
-    let [Expr::Async(future)] = pin.args.iter().collect::<Vec<_>>().as_slice() else { return None };
-    let block = &future.block;
+    let block: &Block = if axum {
+        // Axum extractors are plain `async fn`s: the body is the future.
+        method.sig.asyncness.as_ref()?;
+        &method.block
+    } else {
+        // Leading statements may only bind values; the future is the tail `Box::pin(async move { .. })`.
+        let (tail, leading) = method.block.stmts.split_last()?;
+        if !leading.iter().all(|s| matches!(s, Stmt::Local(_))) {
+            return None;
+        }
+        let Stmt::Expr(Expr::Call(pin), None) = tail else { return None };
+        let Expr::Path(func) = &*pin.func else { return None };
+        let names: Vec<_> = func.path.segments.iter().map(|s| s.ident.to_string()).collect();
+        if names.last().map(String::as_str) != Some("pin") {
+            return None;
+        }
+        let [Expr::Async(future)] = pin.args.iter().collect::<Vec<_>>().as_slice() else { return None };
+        &future.block
+    };
     if !mentions_rejection(block) {
         return None;
     }
@@ -911,11 +951,21 @@ pub(super) fn async_extractor_gate(index: &HandlerIndex, owner: &ModuleKey) -> O
     }
 }
 
-/// True when `owner` has an `impl FromRequest` in this repository, whatever its shape.
+/// The request-extractor traits of the supported frameworks, by resolved path.
+fn extractor_trait(resolved: Option<&str>) -> Option<bool> {
+    match resolved? {
+        "actix_web::FromRequest" => Some(false),
+        "axum::extract::FromRequestParts" | "axum::extract::FromRequest" | "axum_core::extract::FromRequestParts" | "axum_core::extract::FromRequest" => Some(true),
+        _ => None,
+    }
+}
+
+/// True when `owner` has an `impl FromRequest` (or Axum's `FromRequestParts`) in this repository,
+/// whatever its shape.
 fn has_local_from_request(index: &HandlerIndex, owner: &ModuleKey) -> bool {
     index.pending_impls.iter().any(|(_, context, item)| {
         let Some((path, _)) = &item.trait_ else { return false };
-        if external_path(index, context, path, 0).as_deref() != Some("actix_web::FromRequest") {
+        if extractor_trait(external_path(index, context, path, 0).as_deref()).is_none() {
             return false;
         }
         let syn::Type::Path(ty) = &*item.self_ty else { return false };
@@ -1607,6 +1657,15 @@ pub(super) fn assess(
             }
         }
         for evidence in &mut route.authorization {
+            if evidence.mechanism == "VerifiedAuthenticationLayer" {
+                requirements.push(Requirement {
+                    dimension: "authentication".into(), values: vec!["authenticated identity".into()], mechanism: "middleware".into(),
+                    enforcement: Enforcement::Observed, confidence: AuthStrength::Medium,
+                    file: evidence.file.clone(), line: evidence.line, symbol: evidence.symbol.clone().unwrap_or_default(),
+                    explanation: "Library layer rejects requests that lack the configured credential before the handler runs; what the credential grants is not modeled".into(),
+                });
+                continue;
+            }
             let constructor = constructors.get(&evidence.file).and_then(|calls| {
                 let matches:Vec<_>=calls.iter().filter(|(line,symbol,_,_,expression)| *line==evidence.line && evidence.symbol.as_ref().is_some_and(|s|s.replace(' ', "")==*expression || s==symbol)).collect();
                 if let Some(first)=matches.first() { if matches.iter().all(|m|m.4==first.4 && m.2==first.2 && m.3==first.3) {Some(*first)} else {None} } else {None}
