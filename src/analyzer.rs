@@ -29,9 +29,13 @@ mod middleware_resolution_tests;
 mod policy_drift;
 #[cfg(test)]
 mod policy_drift_tests;
+#[cfg(test)]
+mod framework_selection_tests;
 mod axum;
 #[cfg(test)]
 mod axum_tests;
+#[cfg(test)]
+mod poem_tests;
 mod rocket;
 #[cfg(test)]
 mod rocket_tests;
@@ -448,8 +452,90 @@ pub struct HandlerResolutionEvidence {
     pub confidence: String,
 }
 
+/// A web framework whose routes the engine can extract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub enum Framework {
+    #[serde(rename = "actix-web")]
+    ActixWeb,
+    #[serde(rename = "axum")]
+    Axum,
+    #[serde(rename = "rocket")]
+    Rocket,
+    #[serde(rename = "poem")]
+    Poem,
+}
+
+impl Framework {
+    pub const ALL: [Framework; 4] = [Framework::ActixWeb, Framework::Axum, Framework::Rocket, Framework::Poem];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ActixWeb => "actix-web",
+            Self::Axum => "axum",
+            Self::Rocket => "rocket",
+            Self::Poem => "poem",
+        }
+    }
+
+    /// Accepts the crate name or the common short spelling (`actix`, `actix_web`).
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "actix-web" | "actix" => Some(Self::ActixWeb),
+            "axum" => Some(Self::Axum),
+            "rocket" => Some(Self::Rocket),
+            "poem" => Some(Self::Poem),
+            _ => None,
+        }
+    }
+
+    /// Parses a comma-separated list such as `axum,poem`. Empty entries are ignored.
+    pub fn parse_list(list: &str) -> std::result::Result<Vec<Self>, String> {
+        let mut found = Vec::new();
+        for entry in list.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+            let framework = Self::parse(entry).ok_or_else(|| {
+                format!(
+                    "unknown framework `{entry}`; supported: {}",
+                    Self::ALL.iter().map(|f| f.name()).collect::<Vec<_>>().join(", ")
+                )
+            })?;
+            if !found.contains(&framework) {
+                found.push(framework);
+            }
+        }
+        Ok(found)
+    }
+}
+
+/// Options for one analysis. By default every supported framework is analysed, and each file is
+/// read by the extractor of the framework it uses. A caller can restrict the run to some
+/// frameworks; files of an unselected framework then produce no routes (they are never
+/// reinterpreted as another framework's).
+#[derive(Debug, Clone, Default)]
+pub struct AnalysisOptions {
+    /// `None` analyses every supported framework (automatic detection per file).
+    pub frameworks: Option<Vec<Framework>>,
+}
+
+impl AnalysisOptions {
+    pub fn only(frameworks: Vec<Framework>) -> Self {
+        Self { frameworks: Some(frameworks) }
+    }
+
+    fn enabled(&self, framework: Framework) -> bool {
+        self.frameworks.as_ref().is_none_or(|selected| selected.contains(&framework))
+    }
+
+    fn analysed(&self) -> Vec<&'static str> {
+        Framework::ALL.iter().copied().filter(|f| self.enabled(*f)).map(Framework::name).collect()
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct Report {
+    /// The frameworks this run extracted routes for, and whether that was every supported one
+    /// (`"auto"`) or a selection the caller made (`"manual"`).
+    pub frameworks_analyzed: Vec<&'static str>,
+    pub frameworks_mode: &'static str,
     #[serde(skip_serializing)]
     pub local_rejections: Vec<security::LocalRejection>,
     pub candidate_relationships: Vec<policy_drift::Relationship>,
@@ -1543,7 +1629,35 @@ impl HandlerIndex {
     fn is_nonsecurity_factory(&self, crate_key: &Path, module: &[String], expr: &Expr) -> bool {
         self.is_external_nonsecurity_middleware(crate_key, module, expr)
             || self.is_nonrejecting_middleware(crate_key, module, expr)
+            || self.from_fn_definition(crate_key, module, expr).is_some_and(|d| security::block_cannot_reject(&d.function.block, &["run"]))
             || self.is_nonsecurity_function_factory(crate_key, module, expr)
+    }
+
+    /// An in-crate middleware that gates its callers: the request is forwarded only past an
+    /// Unauthorized-class rejection (see `security::block_gates_callers`). Covers `impl Transform`/
+    /// `Service`, Poem's `impl Middleware`/`Endpoint`, and Axum's `from_fn(auth)`.
+    fn is_gating_middleware(&self, crate_key: &Path, module: &[String], expr: &Expr) -> bool {
+        self.middleware_call(crate_key, module, expr).is_some_and(|call| security::block_gates_callers(&call.block, &["call"]))
+            || self.from_fn_definition(crate_key, module, expr).is_some_and(|d| security::block_gates_callers(&d.function.block, &["run"]))
+    }
+
+    /// `axum::middleware::from_fn(f)` / `from_fn_with_state(state, f)` with `f` an in-crate function,
+    /// recognised only through the resolved import.
+    fn from_fn_definition(&self, crate_key: &Path, module: &[String], expr: &Expr) -> Option<&HandlerDefinition> {
+        let Expr::Call(call) = expr else { return None };
+        let Expr::Path(func) = &*call.func else { return None };
+        let context = (crate_key.to_path_buf(), module.to_vec());
+        let argument = match security::external_path(self, &context, &func.path, 0).as_deref() {
+            Some("axum::middleware::from_fn") => call.args.first()?,
+            Some("axum::middleware::from_fn_with_state") => call.args.iter().nth(1)?,
+            _ => return None,
+        };
+        let Expr::Path(target) = argument else { return None };
+        let target = HandlerTarget::Path {
+            segments: target.path.segments.iter().map(|s| s.ident.to_string()).collect(),
+            leading_colon: target.path.leading_colon.is_some(),
+        };
+        self.resolve_handler(crate_key, module, &target).0
     }
 
     /// `SessionMiddleware::builder(..)..build()` and similar, where the type is imported from a
@@ -1553,12 +1667,18 @@ impl HandlerIndex {
         while let Expr::MethodCall(call) = root {
             root = &call.receiver;
         }
-        let Expr::Call(call) = root else { return false };
-        let Expr::Path(func) = &*call.func else { return false };
+        // `.with(Tracing)` names a unit struct directly; otherwise the root is a call.
+        let (mut type_path, constructor) = match root {
+            Expr::Call(call) => match &*call.func {
+                Expr::Path(func) => (func.path.clone(), true),
+                _ => return false,
+            },
+            Expr::Path(path) => (path.path.clone(), false),
+            _ => return false,
+        };
         let context = (crate_key.to_path_buf(), module.to_vec());
         // `Extension(state)` is itself the imported item; `TraceLayer::new()` is a constructor of one.
-        let mut type_path = func.path.clone();
-        if type_path.segments.len() >= 2 {
+        if constructor && type_path.segments.len() >= 2 {
             type_path.segments.pop();
             type_path.segments.pop_punct();
         }
@@ -1570,7 +1690,7 @@ impl HandlerIndex {
     /// impl yields a service whose `call` only forwards to the inner service. Resolution
     /// follows the impls (`impl Transform for T`, its `type Transform = X`, then
     /// `impl Service for X`) and abstains whenever any link is missing or ambiguous.
-    fn is_nonrejecting_middleware(&self, crate_key: &Path, module: &[String], expr: &Expr) -> bool {
+    fn middleware_call(&self, crate_key: &Path, module: &[String], expr: &Expr) -> Option<&syn::ImplItemFn> {
         let mut root = expr;
         while let Expr::MethodCall(call) = root {
             root = &call.receiver;
@@ -1584,12 +1704,12 @@ impl HandlerIndex {
             Expr::Path(p) => Some((&p.path, p.path.segments.len())),
             _ => None,
         };
-        let Some((path, keep)) = type_path else { return false };
+        let Some((path, keep)) = type_path else { return None };
         let target = UsePath {
             segments: path.segments.iter().take(keep).map(|s| s.ident.to_string()).collect(),
             leading_colon: path.leading_colon.is_some(),
         };
-        let Some(middleware) = self.resolve_module(crate_key, module, &target, 0) else { return false };
+        let Some(middleware) = self.resolve_module(crate_key, module, &target, 0) else { return None };
         let self_key = |lexical: &ModuleKey, ty: &syn::Type| -> Option<ModuleKey> {
             let syn::Type::Path(p) = ty else { return None };
             let path = UsePath {
@@ -1598,37 +1718,42 @@ impl HandlerIndex {
             };
             self.resolve_module(&lexical.0, &lexical.1, &path, 0)
         };
-        let trait_is = |item: &syn::ItemImpl, name: &str| {
-            item.trait_.as_ref().and_then(|(p, _)| p.segments.last()).is_some_and(|s| s.ident == name)
+        let trait_is = |item: &syn::ItemImpl, names: &[&str]| {
+            item.trait_.as_ref().and_then(|(p, _)| p.segments.last()).is_some_and(|s| names.iter().any(|n| s.ident == n))
         };
         let transforms: Vec<_> = self
             .pending_impls
             .iter()
-            .filter(|(_, lexical, item)| trait_is(item, "Transform") && self_key(lexical, &item.self_ty).as_ref() == Some(&middleware))
+            .filter(|(_, lexical, item)| trait_is(item, &["Transform", "Middleware"]) && self_key(lexical, &item.self_ty).as_ref() == Some(&middleware))
             .collect();
-        let [(_, lexical, transform)] = transforms.as_slice() else { return false };
+        let [(_, lexical, transform)] = transforms.as_slice() else { return None };
         let service_types: Vec<&syn::Type> = transform
             .items
             .iter()
             .filter_map(|member| match member {
-                syn::ImplItem::Type(t) if t.ident == "Transform" => Some(&t.ty),
+                syn::ImplItem::Type(t) if t.ident == "Transform" || t.ident == "Output" => Some(&t.ty),
                 _ => None,
             })
             .collect();
-        let [service_type] = service_types.as_slice() else { return false };
-        let Some(service) = self_key(lexical, service_type) else { return false };
+        let [service_type] = service_types.as_slice() else { return None };
+        let Some(service) = self_key(lexical, service_type) else { return None };
         let calls: Vec<&syn::ImplItemFn> = self
             .pending_impls
             .iter()
-            .filter(|(_, lexical, item)| trait_is(item, "Service") && self_key(lexical, &item.self_ty).as_ref() == Some(&service))
+            .filter(|(_, lexical, item)| trait_is(item, &["Service", "Endpoint"]) && self_key(lexical, &item.self_ty).as_ref() == Some(&service))
             .flat_map(|(_, _, item)| item.items.iter())
             .filter_map(|member| match member {
                 syn::ImplItem::Fn(f) if f.sig.ident == "call" => Some(f),
                 _ => None,
             })
             .collect();
-        let [call] = calls.as_slice() else { return false };
-        security::call_cannot_reject(call)
+        let [call] = calls.as_slice() else { return None };
+        Some(call)
+    }
+
+    /// An in-crate middleware whose service's `call` only forwards to the inner service.
+    fn is_nonrejecting_middleware(&self, crate_key: &Path, module: &[String], expr: &Expr) -> bool {
+        self.middleware_call(crate_key, module, expr).is_some_and(security::call_cannot_reject)
     }
 
     fn is_nonsecurity_function_factory(&self, crate_key: &Path, module: &[String], expr: &Expr) -> bool {
@@ -3425,6 +3550,10 @@ fn comparison_key(route: &RouteReference) -> String {
 }
 
 pub fn analyze_repository(root: &Path) -> Result<Report> {
+    analyze_repository_with(root, &AnalysisOptions::default())
+}
+
+pub fn analyze_repository_with(root: &Path, options: &AnalysisOptions) -> Result<Report> {
     let mut files_scanned = 0;
     let mut parse_errors = Vec::new();
     let mut routes = Vec::new();
@@ -3492,7 +3621,7 @@ pub fn analyze_repository(root: &Path) -> Result<Report> {
     for (_, file_path, syntax) in &parsed_files {
         // Both skip files the Actix visitor would misread: it matches `.route(..)` by name, and a bare
         // `#[get(..)]` (Rocket's `#[macro_use] extern crate rocket;` style) as an Actix attribute route.
-        if axum::is_axum_only(syntax) || rocket::is_rocket_only(syntax) {
+        if axum::is_axum_only(syntax) || rocket::is_rocket_only(syntax) || !options.enabled(Framework::ActixWeb) {
             continue;
         }
         let mut visitor = RouteVisitor::new(file_path.clone(), &index);
@@ -3511,13 +3640,23 @@ pub fn analyze_repository(root: &Path) -> Result<Report> {
     registration::merge_mounts(&mut routes, mounted_routes);
     // Axum routers are values built by builder chains, so they are evaluated separately from Actix
     // registrations and feed the same route model.
-    let axum = axum::extract(&parsed_files, &index);
-    routes.extend(axum.routes);
-    diagnostics.extend(axum.diagnostics);
+    if options.enabled(Framework::Axum) {
+        let axum = axum::extract(&parsed_files, &index);
+        routes.extend(axum.routes);
+        diagnostics.extend(axum.diagnostics);
+    }
+    // Poem builds routers like Axum does and shares the evaluator.
+    if options.enabled(Framework::Poem) {
+        let poem = axum::extract_poem(&parsed_files, &index);
+        routes.extend(poem.routes);
+        diagnostics.extend(poem.diagnostics);
+    }
     // Rocket routes are attributes joined to `mount(..)` calls; see rocket.rs.
-    let rocket = rocket::extract(&parsed_files, &index);
-    routes.extend(rocket.routes);
-    diagnostics.extend(rocket.diagnostics);
+    if options.enabled(Framework::Rocket) {
+        let rocket = rocket::extract(&parsed_files, &index);
+        routes.extend(rocket.routes);
+        diagnostics.extend(rocket.diagnostics);
+    }
     let security_assessments = security::assess(&mut routes, &parsed_files, &index);
     let (candidate_relationships, resource_evidence) =
         policy_drift::discover(root, &routes, &index);
@@ -3640,6 +3779,8 @@ pub fn analyze_repository(root: &Path) -> Result<Report> {
     let review_observations = policy_drift::reviews(&peer_groups, &security_assessments, &finding_details);
     let check_comparisons = security::check_contrasts(&routes, &candidate_relationships, &security_assessments, &index);
     Ok(Report {
+        frameworks_analyzed: options.analysed(),
+        frameworks_mode: if options.frameworks.is_some() { "manual" } else { "auto" },
         check_comparisons,
         review_observations,
         local_rejections,

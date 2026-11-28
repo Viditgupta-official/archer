@@ -21,7 +21,7 @@ const NONSECURITY_MIDDLEWARE: [&str; 6] = ["Cors", "Logger", "Compress", "Normal
 /// bare type name, so a custom in-crate `SessionMiddleware` that rejects callers is not swallowed.
 /// `SessionMiddleware`/`IdentityMiddleware` only load session or identity state that handlers
 /// then read, and `TracingLogger` only emits spans; none accepts or rejects a caller itself.
-pub(super) const EXTERNAL_NONSECURITY_MIDDLEWARE: [&str; 24] = [
+pub(super) const EXTERNAL_NONSECURITY_MIDDLEWARE: [&str; 40] = [
     "actix_session::SessionMiddleware",
     "actix_identity::IdentityMiddleware",
     "tracing_actix_web::TracingLogger",
@@ -47,6 +47,23 @@ pub(super) const EXTERNAL_NONSECURITY_MIDDLEWARE: [&str; 24] = [
     "tower_http::sensitive_headers::SetSensitiveRequestHeadersLayer",
     "tower_sessions::SessionManagerLayer",
     "tower_http::compression::DecompressionLayer",
+    // Poem middleware that observes, shapes or limits a request without deciding who may make it.
+    "poem::middleware::AddData",
+    "poem::middleware::CatchPanic",
+    "poem::middleware::Compression",
+    "poem::middleware::Cors",
+    "poem::middleware::CookieJarManager",
+    "poem::middleware::NormalizePath",
+    "poem::middleware::RequestId",
+    "poem::middleware::SetHeader",
+    "poem::middleware::SizeLimit",
+    "poem::middleware::Tracing",
+    "poem::session::CookieSession",
+    "poem::session::ServerSession",
+    "poem::middleware::TowerLayerCompatExt",
+    "poem::middleware::OpenTelemetryTracing",
+    "poem::middleware::OpenTelemetryMetrics",
+    "poem::middleware::TokioMetrics",
 ];
 
 /// Library layers whose `bearer(..)`/`basic(..)` constructors answer 401 to a request that lacks the
@@ -63,8 +80,9 @@ pub(super) const VERIFIED_AUTHENTICATION_LAYERS: [&str; 3] = [
 /// early `return`, `?` on something other than an awaited inner future, response or
 /// error construction, unknown macro, or authorization-looking identifier makes it
 /// abstain, and the middleware then stays unresolved evidence.
-pub(super) fn call_cannot_reject(call: &syn::ImplItemFn) -> bool {
-    struct Scan {
+pub(super) fn block_cannot_reject(block: &Block, forwards: &[&str]) -> bool {
+    struct Scan<'a> {
+        names: &'a [&'a str],
         forwards: bool,
         clean: bool,
     }
@@ -80,7 +98,7 @@ pub(super) fn call_cannot_reject(call: &syn::ImplItemFn) -> bool {
             .iter()
             .any(|needle| lower.contains(needle))
     }
-    impl<'ast> Visit<'ast> for Scan {
+    impl<'ast> Visit<'ast> for Scan<'_> {
         fn visit_expr_return(&mut self, _: &'ast syn::ExprReturn) {
             self.clean = false;
         }
@@ -92,8 +110,24 @@ pub(super) fn call_cannot_reject(call: &syn::ImplItemFn) -> bool {
         }
         fn visit_macro(&mut self, node: &'ast syn::Macro) {
             let name = node.path.segments.last().map(|s| s.ident.to_string()).unwrap_or_default();
-            if !["format", "debug", "info", "warn", "trace", "error", "vec", "matches"].contains(&name.as_str()) {
+            if !["format", "debug", "info", "warn", "trace", "error", "vec", "matches", "println", "eprintln", "print", "eprint", "dbg"].contains(&name.as_str()) {
                 self.clean = false;
+            }
+        }
+        // A pattern only destructures a value the middleware already holds (`Err(err) => ..` matching
+        // the inner service's result); it cannot construct a rejection.
+        fn visit_pat(&mut self, _: &'ast Pat) {}
+        // `Err(err)` that hands back the inner service's own error is a pass-through, not a rejection
+        // the middleware constructs. `Err(Error::from_status(..))` still is.
+        fn visit_expr_call(&mut self, node: &'ast ExprCall) {
+            let passes_error_through = matches!(&*node.func, Expr::Path(p) if p.path.is_ident("Err"))
+                && matches!(node.args.first(), Some(Expr::Path(arg)) if node.args.len() == 1 && arg.path.get_ident().is_some());
+            if passes_error_through {
+                for arg in &node.args {
+                    self.visit_expr(arg);
+                }
+            } else {
+                visit::visit_expr_call(self, node);
             }
         }
         fn visit_ident(&mut self, ident: &'ast proc_macro2::Ident) {
@@ -102,15 +136,114 @@ pub(super) fn call_cannot_reject(call: &syn::ImplItemFn) -> bool {
             }
         }
         fn visit_expr_method_call(&mut self, node: &'ast ExprMethodCall) {
-            if node.method == "call" {
+            if self.names.iter().any(|name| node.method == name) {
                 self.forwards = true;
+            }
+            // `resp.into_response()` converts a value the middleware already holds (usually the inner
+            // service's response); `StatusCode::X.into_response()` or `(..).into_response()` builds one.
+            if node.method == "into_response" && matches!(&*node.receiver, Expr::Path(p) if p.path.get_ident().is_some()) {
+                self.visit_expr(&node.receiver);
+                for arg in &node.args {
+                    self.visit_expr(arg);
+                }
+                return;
             }
             syn::visit::visit_expr_method_call(self, node);
         }
     }
-    let mut scan = Scan { forwards: false, clean: true };
-    scan.visit_block(&call.block);
+    let mut scan = Scan { names: forwards, forwards: false, clean: true };
+    scan.visit_block(block);
     scan.clean && scan.forwards
+}
+
+pub(super) fn call_cannot_reject(call: &syn::ImplItemFn) -> bool {
+    block_cannot_reject(&call.block, &["call"])
+}
+
+/// Proves that a middleware body gates its callers: every call that forwards the request is either
+/// inside a conditional branch or preceded, in an enclosing block, by a top-level statement that
+/// rejects with an Unauthorized-class error, and such a rejection exists. This is what
+/// `if authorized { return self.ep.call(req).await; } Err(UNAUTHORIZED)` and
+/// `let t = header.ok_or(UNAUTHORIZED)?; next.run(req).await` both look like. It does not prove the
+/// condition checks credentials, only that the request is not passed on unconditionally and that
+/// the code itself calls the failure an authentication failure. Forbidden-only rejections are
+/// authorization, not authentication, and are not credited here.
+pub(super) fn block_gates_callers(block: &Block, forwards: &[&str]) -> bool {
+    struct Gate<'a> {
+        names: &'a [&'a str],
+        conditional: usize,
+        guarded: Vec<bool>,
+        forwarded: bool,
+        bypass: bool,
+    }
+    fn unauthorized_statement(stmt: &Stmt) -> bool {
+        let mentions = |node: &dyn ToTokens| mentions_unauthorized(node);
+        match stmt {
+            Stmt::Local(local) => local.init.as_ref().is_some_and(|init| {
+                matches!(&*init.expr, Expr::Try(t) if mentions(&t.expr)) || init.diverge.as_ref().is_some_and(|(_, other)| mentions(other))
+            }),
+            Stmt::Expr(Expr::Try(t), Some(_)) => mentions(&t.expr),
+            // `if !ok { return Err(..) }` or `if !ok { return StatusCode::UNAUTHORIZED.into_response(); }`
+            Stmt::Expr(Expr::If(node), _) => {
+                mentions(&node.then_branch) && matches!(node.then_branch.stmts.last(), Some(Stmt::Expr(Expr::Return(_), _)))
+            }
+            _ => false,
+        }
+    }
+    impl<'ast> Visit<'ast> for Gate<'_> {
+        fn visit_block(&mut self, block: &'ast Block) {
+            self.guarded.push(false);
+            for stmt in &block.stmts {
+                self.visit_stmt(stmt);
+                if unauthorized_statement(stmt) {
+                    if let Some(last) = self.guarded.last_mut() {
+                        *last = true;
+                    }
+                }
+            }
+            self.guarded.pop();
+        }
+        fn visit_expr_if(&mut self, node: &'ast ExprIf) {
+            self.visit_expr(&node.cond);
+            self.conditional += 1;
+            self.visit_block(&node.then_branch);
+            if let Some((_, other)) = &node.else_branch {
+                self.visit_expr(other);
+            }
+            self.conditional -= 1;
+        }
+        fn visit_expr_match(&mut self, node: &'ast syn::ExprMatch) {
+            self.visit_expr(&node.expr);
+            self.conditional += 1;
+            for arm in &node.arms {
+                self.visit_expr(&arm.body);
+            }
+            self.conditional -= 1;
+        }
+        fn visit_expr_method_call(&mut self, node: &'ast ExprMethodCall) {
+            if self.names.iter().any(|name| node.method == name) {
+                self.forwarded = true;
+                if self.conditional == 0 && !self.guarded.iter().any(|g| *g) {
+                    self.bypass = true;
+                }
+            }
+            visit::visit_expr_method_call(self, node);
+        }
+    }
+    let mut gate = Gate { names: forwards, conditional: 0, guarded: Vec::new(), forwarded: false, bypass: false };
+    gate.visit_block(block);
+    gate.forwarded && !gate.bypass && mentions_unauthorized(block)
+}
+
+pub(super) fn mentions_unauthorized<T: ToTokens + ?Sized>(node: &T) -> bool {
+    fn walk(tree: proc_macro2::TokenTree) -> bool {
+        match tree {
+            proc_macro2::TokenTree::Ident(ident) => UNAUTHORIZED_ERRORS.contains(&ident.to_string().as_str()),
+            proc_macro2::TokenTree::Group(group) => group.stream().into_iter().any(walk),
+            _ => false,
+        }
+    }
+    node.to_token_stream().into_iter().any(walk)
 }
 
 /// True when a function's declared return type is a known non-security
@@ -1015,9 +1148,10 @@ pub(super) fn async_extractor_gate(index: &HandlerIndex, owner: &ModuleKey) -> O
     }
     let (path, _) = item.trait_.as_ref()?;
     let framework = extractor_trait(external_path(index, &matched_context, path, 0).as_deref())?;
-    let axum = framework == Framework::Axum;
+    // Axum and Poem extractors are plain `async fn`s whose body is the future.
+    let axum = matches!(framework, Framework::Axum | Framework::Poem);
     let method = item.items.iter().find_map(|member| match member {
-        syn::ImplItem::Fn(m) if m.sig.ident == "from_request" || (axum && m.sig.ident == "from_request_parts") => Some(m),
+        syn::ImplItem::Fn(m) if m.sig.ident == "from_request" || (axum && (m.sig.ident == "from_request_parts" || m.sig.ident == "from_request_without_body")) => Some(m),
         _ => None,
     })?;
     let line = method.sig.ident.span().start().line;
@@ -1059,6 +1193,7 @@ enum Framework {
     Actix,
     Axum,
     Rocket,
+    Poem,
 }
 
 /// The request-extractor traits of the supported frameworks, by resolved path.
@@ -1067,6 +1202,7 @@ fn extractor_trait(resolved: Option<&str>) -> Option<Framework> {
         "actix_web::FromRequest" => Some(Framework::Actix),
         "axum::extract::FromRequestParts" | "axum::extract::FromRequest" | "axum_core::extract::FromRequestParts" | "axum_core::extract::FromRequest" => Some(Framework::Axum),
         "rocket::request::FromRequest" => Some(Framework::Rocket),
+        "poem::FromRequest" | "poem::web::FromRequest" => Some(Framework::Poem),
         _ => None,
     }
 }
@@ -1786,7 +1922,7 @@ pub(super) fn assess(
                     dimension: "authentication".into(), values: vec!["authenticated identity".into()], mechanism: "middleware".into(),
                     enforcement: Enforcement::Observed, confidence: AuthStrength::Medium,
                     file: evidence.file.clone(), line: evidence.line, symbol: evidence.symbol.clone().unwrap_or_default(),
-                    explanation: "Library layer rejects requests that lack the configured credential before the handler runs; what the credential grants is not modeled".into(),
+                    explanation: "A layer rejects requests that fail its credential check before the handler runs (a recognised library layer, or an in-crate middleware that forwards only past an Unauthorized-class rejection); what the credential grants is not modeled".into(),
                 });
                 continue;
             }

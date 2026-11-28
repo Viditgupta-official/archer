@@ -406,25 +406,33 @@ pub(super) fn extract(files: &[(ModuleKey, PathBuf, syn::File)], index: &Handler
     Extracted { routes, diagnostics }
 }
 
-fn build_routes(index: &HandlerIndex, handler: &Handler, attr: &AttrRoute, prefix: &str, application: &str) -> Vec<Route> {
-    let mut authorization = handler.evidence.clone();
-    for attribute in handler.attrs {
-        let resolved = security::external_path(index, &(handler.ctx.crate_key.clone(), handler.ctx.module.clone()), attribute.path(), 0);
+/// Evidence from authorization attribute macros on a handler (`#[protect("ROLE")]`), each a verified
+/// gate. Recognised only through the resolved import, so an in-crate `protect` proves nothing.
+pub(super) fn attribute_guards(index: &HandlerIndex, context: &ModuleKey, attributes: &[syn::Attribute], file: &Path, handler: &str) -> Vec<AuthEvidence> {
+    let mut evidence = Vec::new();
+    for attribute in attributes {
+        let resolved = security::external_path(index, context, attribute.path(), 0);
         if !resolved.as_deref().is_some_and(|p| PROTECT_MACROS.contains(&p)) {
             continue;
         }
         let Some(values) = protect_authorities(attribute) else { continue };
         let roles = values.iter().any(|v| v.to_lowercase().contains("role"));
-        authorization.push(AuthEvidence {
+        evidence.push(AuthEvidence {
             kind: if roles { AuthEvidenceKind::RoleCheck } else { AuthEvidenceKind::PermissionCheck },
             mechanism: "AttributeGuard".into(),
             symbol: Some(values.join(", ")),
-            file: handler.file.clone(),
+            file: file.to_path_buf(),
             line: attribute.span().start().line,
-            handler: Some(handler.name.clone()),
+            handler: Some(handler.to_string()),
             strength: AuthStrength::Strong,
         });
     }
+    evidence
+}
+
+fn build_routes(index: &HandlerIndex, handler: &Handler, attr: &AttrRoute, prefix: &str, application: &str) -> Vec<Route> {
+    let mut authorization = handler.evidence.clone();
+    authorization.extend(attribute_guards(index, &(handler.ctx.crate_key.clone(), handler.ctx.module.clone()), handler.attrs, &handler.file, &handler.name));
     attr.methods
         .iter()
         .map(|method| Route {

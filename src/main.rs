@@ -11,7 +11,7 @@ use archer::analyzer;
     about = "ARCHER — AST-based authorization drift detection framework"
 )]
 struct Cli {
-    /// Rust/Actix-Web repository or file to analyze
+    /// Rust web-service repository or file to analyze
     path: PathBuf,
 
     /// Emit the report as JSON for programmatic consumers
@@ -29,6 +29,11 @@ struct Cli {
     /// Deeply explain the authorization contract, peers, and provenance for a specific route
     #[arg(long)]
     explain: Option<String>,
+
+    /// Analyse only these frameworks (comma-separated: actix-web, axum, rocket, poem). By default
+    /// every supported framework is analysed and each file is read as the framework it uses
+    #[arg(long, value_name = "LIST")]
+    frameworks: Option<String>,
 }
 
 fn main() -> Result<()> {
@@ -36,6 +41,9 @@ fn main() -> Result<()> {
 
     // Change-aware drift analysis mode
     if let Some(git_ref_opt) = &cli.diff {
+        if cli.frameworks.is_some() {
+            anyhow::bail!("--frameworks cannot be combined with --diff; change-aware analysis reads every supported framework");
+        }
         let diff_report = analyzer::analyze_repository_diff(&cli.path, git_ref_opt.as_deref())?;
         if cli.json {
             println!("{}", serde_json::to_string_pretty(&diff_report)?);
@@ -96,7 +104,17 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let report = analyzer::analyze_repository(&cli.path)?;
+    let options = match &cli.frameworks {
+        Some(list) => {
+            let frameworks = analyzer::Framework::parse_list(list).map_err(|message| anyhow::anyhow!(message))?;
+            if frameworks.is_empty() {
+                anyhow::bail!("--frameworks needs at least one framework");
+            }
+            analyzer::AnalysisOptions::only(frameworks)
+        }
+        None => analyzer::AnalysisOptions::default(),
+    };
+    let report = analyzer::analyze_repository_with(&cli.path, &options)?;
 
     if cli.json {
         println!("{}", serde_json::to_string_pretty(&report)?);

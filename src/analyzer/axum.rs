@@ -8,16 +8,52 @@
 //! * `.layer(l)` and `.route_layer(l)` wrap only the routes registered *before* the call, unlike
 //!   Actix `wrap`, which covers a whole scope. A layer's evidence is attached accordingly.
 //!
+//! Poem builds routers the same way (`Route::new().at(path, get(h)).nest(prefix, r).with(m)`), so
+//! the evaluator is shared and a `Dialect` maps each framework's method names onto these three
+//! operations: register a route, nest a router, wrap what was registered so far.
+//!
 //! Output is the same `Route` model the Actix visitor produces, so assessment, peer grouping and
 //! drift detection need no changes. Anything not understood is reported as a diagnostic and never
 //! as a public route.
 use super::*;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Dialect {
+    Axum,
+    Poem,
+}
+
+impl Dialect {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Axum => "axum",
+            Self::Poem => "poem",
+        }
+    }
+
+    fn mentions(self, ident: &str) -> bool {
+        match self {
+            Self::Axum => ident == "axum",
+            Self::Poem => ident == "poem" || ident.starts_with("poem_"),
+        }
+    }
+
+    fn router(self) -> &'static str {
+        match self {
+            Self::Axum => "Router",
+            Self::Poem => "Route",
+        }
+    }
+}
 
 #[derive(Clone)]
 struct Ctx {
     file: PathBuf,
     crate_key: PathBuf,
     module: Vec<String>,
+    /// Functions declared inside the body being evaluated (`fn main() { #[handler] fn hello() .. }`),
+    /// which the handler index does not contain.
+    locals: std::rc::Rc<HashMap<String, ItemFn>>,
 }
 
 #[derive(Clone)]
@@ -37,6 +73,12 @@ pub(super) struct Extracted {
 }
 
 const METHOD_FNS: [&str; 9] = ["get", "post", "put", "patch", "delete", "head", "options", "trace", "connect"];
+/// Poem methods that configure an endpoint without registering routes. None of them can reject a
+/// request: `before` and `after` only rewrite a request or response.
+const POEM_PASS_THROUGH: [&str; 11] = [
+    "data", "before", "after", "map_to_response", "on_request", "on_response", "catch_error", "catch_all_error",
+    "inspect_error", "inspect_all_error", "into_endpoint",
+];
 const PASS_THROUGH: [&str; 8] = [
     "with_state", "fallback", "fallback_service", "method_not_allowed_fallback", "reset_fallback", "into_make_service",
     "into_make_service_with_connect_info", "into_service",
@@ -52,6 +94,7 @@ struct Bound {
 }
 
 struct Extractor<'a> {
+    dialect: Dialect,
     index: &'a HandlerIndex,
     diagnostics: Vec<registration::Diagnostic>,
     stack: Vec<String>,
@@ -61,12 +104,27 @@ struct Extractor<'a> {
 }
 
 pub(super) fn extract(files: &[(ModuleKey, PathBuf, syn::File)], index: &HandlerIndex) -> Extracted {
+    extract_for(files, index, Dialect::Axum)
+}
+
+pub(super) fn extract_poem(files: &[(ModuleKey, PathBuf, syn::File)], index: &HandlerIndex) -> Extracted {
+    extract_for(files, index, Dialect::Poem)
+}
+
+fn extract_for(files: &[(ModuleKey, PathBuf, syn::File)], index: &HandlerIndex, dialect: Dialect) -> Extracted {
+    fn mentions(token: proc_macro2::TokenTree, dialect: Dialect) -> bool {
+        match token {
+            proc_macro2::TokenTree::Ident(ident) => dialect.mentions(&ident.to_string()),
+            proc_macro2::TokenTree::Group(group) => group.stream().into_iter().any(|t| mentions(t, dialect)),
+            _ => false,
+        }
+    }
     let axum_files: HashSet<&Path> = files
         .iter()
-        .filter(|(_, _, syntax)| syntax.to_token_stream().into_iter().any(mentions_axum))
+        .filter(|(_, _, syntax)| syntax.to_token_stream().into_iter().any(|t| mentions(t, dialect)))
         .map(|(_, path, _)| path.as_path())
         .collect();
-    let mut extractor = Extractor { index, diagnostics: Vec::new(), stack: Vec::new(), followed: HashSet::new() };
+    let mut extractor = Extractor { dialect, index, diagnostics: Vec::new(), stack: Vec::new(), followed: HashSet::new() };
     let definitions: Vec<&HandlerDefinition> = index
         .definitions
         .iter()
@@ -94,7 +152,7 @@ pub(super) fn extract(files: &[(ModuleKey, PathBuf, syn::File)], index: &Handler
             continue;
         }
         for (ordinal, drafts) in groups.into_iter().enumerate() {
-            let application = format!("axum:{}:{}:{ordinal}", definition.file.display(), definition.name);
+            let application = format!("{}:{}:{}:{ordinal}", dialect.name(), definition.file.display(), definition.name);
             for draft in drafts {
                 routes.push(extractor.route(draft, &application));
             }
@@ -122,20 +180,25 @@ pub(super) fn is_axum_only(syntax: &syn::File) -> bool {
     axum && !actix
 }
 
-fn mentions_axum(token: proc_macro2::TokenTree) -> bool {
-    match token {
-        proc_macro2::TokenTree::Ident(ident) => ident == "axum",
-        proc_macro2::TokenTree::Group(group) => group.stream().into_iter().any(mentions_axum),
-        _ => false,
-    }
-}
-
 fn identity(definition: &HandlerDefinition) -> String {
     format!("{}:{}:{}", definition.file.display(), definition.name, definition.function.sig.ident.span().start().line)
 }
 
 fn context(definition: &HandlerDefinition) -> Ctx {
-    Ctx { file: definition.file.clone(), crate_key: definition.crate_key.clone(), module: definition.module.clone() }
+    struct Locals(HashMap<String, ItemFn>);
+    impl<'ast> Visit<'ast> for Locals {
+        fn visit_item_fn(&mut self, node: &'ast ItemFn) {
+            self.0.insert(node.sig.ident.to_string(), node.clone());
+        }
+    }
+    let mut locals = Locals(HashMap::new());
+    locals.visit_block(&definition.function.block);
+    Ctx {
+        file: definition.file.clone(),
+        crate_key: definition.crate_key.clone(),
+        module: definition.module.clone(),
+        locals: std::rc::Rc::new(locals.0),
+    }
 }
 
 fn string_literal(expr: &Expr) -> Option<(String, usize)> {
@@ -202,22 +265,26 @@ fn callee_path(expr: &Expr) -> Option<&syn::Path> {
     }
 }
 
-fn is_router_root(expr: &Expr) -> bool {
+fn is_router_root(expr: &Expr, dialect: Dialect) -> bool {
     callee_path(expr).is_some_and(|path| {
         let names: Vec<_> = path.segments.iter().map(|s| s.ident.to_string()).collect();
-        names.ends_with(&["Router".to_string(), "new".to_string()]) || names.ends_with(&["Router".to_string(), "default".to_string()])
+        let mut roots = vec![dialect.router().to_string()];
+        if dialect == Dialect::Poem {
+            roots.push("RouteScheme".to_string());
+        }
+        roots.iter().any(|root| names.ends_with(&[root.clone(), "new".to_string()]) || names.ends_with(&[root.clone(), "default".to_string()]))
     })
 }
 
 /// The handler a method router names, with any `.layer(..)` wrappers around it
 /// (`get(kv_get.layer(CompressionLayer::new()))`), which wrap that handler's route only.
-fn peel_handler(expr: &Expr) -> (HandlerTarget, Vec<&Expr>) {
+fn peel_handler(expr: &Expr, dialect: Dialect) -> (HandlerTarget, Vec<&Expr>) {
     let mut layers = Vec::new();
     let mut current = expr;
     loop {
         match current {
             Expr::Paren(inner) => current = &inner.expr,
-            Expr::MethodCall(call) if call.method == "layer" => {
+            Expr::MethodCall(call) if call.method == wrapper_method(dialect) => {
                 layers.extend(call.args.first());
                 current = &call.receiver;
             }
@@ -237,6 +304,14 @@ fn peel_handler(expr: &Expr) -> (HandlerTarget, Vec<&Expr>) {
 }
 
 /// `MethodFilter::GET` and similar; anything else (a combined filter) is not one method.
+/// The method that wraps one handler or method router in a middleware.
+fn wrapper_method(dialect: Dialect) -> &'static str {
+    match dialect {
+        Dialect::Axum => "layer",
+        Dialect::Poem => "with",
+    }
+}
+
 fn filter_method(expr: &Expr) -> String {
     match expr {
         Expr::Path(path) => path.path.segments.last().map_or("ANY".into(), |s| s.ident.to_string().to_uppercase()),
@@ -271,7 +346,7 @@ impl Extractor<'_> {
         impl<'ast> Visit<'ast> for Nests<'_, '_> {
             fn visit_expr_method_call(&mut self, node: &'ast ExprMethodCall) {
                 let router = match node.method.to_string().as_str() {
-                    "nest" => node.args.iter().nth(1),
+                    "nest" | "nest_no_strip" => node.args.iter().nth(1),
                     "merge" => node.args.first(),
                     _ => None,
                 };
@@ -325,7 +400,8 @@ impl Extractor<'_> {
         let mut bound = Bound::default();
         let mut order: Vec<(String, usize)> = Vec::new();
         let mut roots = Vec::new();
-        for stmt in &block.stmts {
+        let mut handled: HashSet<usize> = HashSet::new();
+        for (position, stmt) in block.stmts.iter().enumerate() {
             match stmt {
                 Stmt::Local(local) => {
                     let Some(init) = &local.init else { continue };
@@ -340,6 +416,7 @@ impl Extractor<'_> {
                     let Some(name) = name else { continue };
                     match self.eval(&init.expr, &ctx, &mut bound, 0) {
                         Some(drafts) => {
+                            handled.insert(position);
                             bound.next += 1;
                             let id = bound.next;
                             bound.drafts.insert(name.clone(), (id, drafts));
@@ -354,6 +431,7 @@ impl Extractor<'_> {
                     let Expr::Path(left) = &*assign.left else { continue };
                     let Some(name) = left.path.get_ident().map(|i| i.to_string()) else { continue };
                     if let Some(drafts) = self.eval(&assign.right, &ctx, &mut bound, 0) {
+                        handled.insert(position);
                         bound.next += 1;
                         let id = bound.next;
                         bound.drafts.insert(name.clone(), (id, drafts));
@@ -362,11 +440,59 @@ impl Extractor<'_> {
                 }
                 Stmt::Expr(tail, None) => {
                     if let Some(drafts) = self.eval(tail, &ctx, &mut bound, 0) {
+                        handled.insert(position);
                         roots.push(drafts);
                     }
                 }
                 _ => {}
             }
+        }
+        // A router built right where it is used (`Server::new(..).run(Route::new()....)`) is a root
+        // too; variables passed the same way are claimed by `eval`, which also marks them used.
+        struct Inline<'e, 'a, 'b> {
+            extractor: &'e mut Extractor<'a>,
+            ctx: &'e Ctx,
+            bound: &'e mut Bound,
+            roots: &'e mut Vec<Vec<Draft>>,
+            _marker: std::marker::PhantomData<&'b ()>,
+        }
+        impl<'ast> Visit<'ast> for Inline<'_, '_, '_> {
+            fn visit_block(&mut self, _: &'ast Block) {}
+            fn visit_expr_closure(&mut self, _: &'ast ExprClosure) {}
+            fn visit_expr_async(&mut self, _: &'ast syn::ExprAsync) {}
+            fn visit_expr_call(&mut self, node: &'ast ExprCall) {
+                self.visit_expr(&node.func);
+                for arg in &node.args {
+                    self.argument(arg);
+                }
+            }
+            fn visit_expr_method_call(&mut self, node: &'ast ExprMethodCall) {
+                self.visit_expr(&node.receiver);
+                for arg in &node.args {
+                    self.argument(arg);
+                }
+            }
+        }
+        impl<'ast> Inline<'_, '_, '_> {
+            fn argument(&mut self, arg: &'ast Expr) {
+                match self.extractor.eval(arg, self.ctx, self.bound, 0) {
+                    Some(drafts) => self.roots.push(drafts),
+                    None => self.visit_expr(arg),
+                }
+            }
+        }
+        for (position, stmt) in block.stmts.iter().enumerate() {
+            if handled.contains(&position) {
+                continue;
+            }
+            let expression = match stmt {
+                Stmt::Expr(expr, _) => Some(expr),
+                Stmt::Local(local) => local.init.as_ref().map(|init| &*init.expr),
+                _ => None,
+            };
+            let Some(expression) = expression else { continue };
+            let mut inline = Inline { extractor: self, ctx: &ctx, bound: &mut bound, roots: &mut roots, _marker: std::marker::PhantomData };
+            inline.visit_expr(expression);
         }
         for (name, id) in order {
             let current = bound.drafts.get(&name).is_some_and(|(current, _)| *current == id);
@@ -394,7 +520,7 @@ impl Extractor<'_> {
                 bound.used.insert(id);
                 Some(drafts)
             }
-            Expr::Call(_) if is_router_root(expr) => Some(Vec::new()),
+            Expr::Call(_) if is_router_root(expr, self.dialect) => Some(Vec::new()),
             Expr::Call(_) => {
                 // A call of a function that returns a router: follow it into its definition.
                 let path = callee_path(expr)?;
@@ -412,12 +538,7 @@ impl Extractor<'_> {
     }
 
     fn eval_chain(&mut self, call: &ExprMethodCall, ctx: &Ctx, bound: &mut Bound, depth: usize) -> Option<Vec<Draft>> {
-        let name = call.method.to_string();
-        let known = ["route", "nest", "merge", "layer", "route_layer", "nest_service", "route_service"].contains(&name.as_str())
-            || PASS_THROUGH.contains(&name.as_str());
-        if !known {
-            return None;
-        }
+        let name = self.operation(&call.method.to_string())?;
         let mut drafts = self.eval(&call.receiver, ctx, bound, depth)?;
         let line = call.span().start().line;
         match name.as_str() {
@@ -459,7 +580,7 @@ impl Extractor<'_> {
                 Some(merged) => drafts.extend(merged),
                 None => self.diagnostic(ctx, line, "unsupported_registration", "Merged router could not be resolved; its routes are not reported"),
             },
-            "layer" | "route_layer" => {
+            "layer" => {
                 if let Some(layer) = call.args.first() {
                     let evidence = self.layer_evidence(layer, ctx, line);
                     for draft in &mut drafts {
@@ -467,7 +588,7 @@ impl Extractor<'_> {
                     }
                 }
             }
-            "nest_service" | "route_service" => {
+            "service" => {
                 self.diagnostic(ctx, line, "unsupported_registration", "A mounted tower service is not analyzed; routes inside it are not reported");
             }
             _ => {}
@@ -475,10 +596,26 @@ impl Extractor<'_> {
         Some(drafts)
     }
 
+    /// Maps a framework's method name onto the operation it performs, or None when it is not part of
+    /// building a router. Everything that only configures the router passes through unchanged.
+    fn operation(&self, method: &str) -> Option<String> {
+        let operation = match (self.dialect, method) {
+            (Dialect::Axum, "route") | (Dialect::Poem, "at") => "route",
+            (_, "nest") | (Dialect::Poem, "nest_no_strip") => "nest",
+            (Dialect::Axum, "merge") | (Dialect::Poem, "https" | "http") => "merge",
+            (Dialect::Axum, "layer" | "route_layer") | (Dialect::Poem, "with" | "around") => "layer",
+            (Dialect::Axum, "nest_service" | "route_service") => "service",
+            (Dialect::Axum, other) if PASS_THROUGH.contains(&other) => "pass",
+            (Dialect::Poem, other) if POEM_PASS_THROUGH.contains(&other) => "pass",
+            _ => return None,
+        };
+        Some(operation.to_string())
+    }
+
     fn make_draft(&mut self, ctx: &Ctx, method: String, handler: Option<&Expr>) -> Draft {
         let (target, wrappers) = match handler {
             Some(expr) => {
-                let (target, wrappers) = peel_handler(expr);
+                let (target, wrappers) = peel_handler(expr, self.dialect);
                 (Some(target), wrappers)
             }
             None => (None, Vec::new()),
@@ -527,6 +664,12 @@ impl Extractor<'_> {
                     drafts.push(made);
                 }
             }
+            Some(name) if name == "new" && self.dialect == Dialect::Poem && callee_path(current).is_some_and(|p| p.segments.iter().rev().nth(1).is_some_and(|s| s.ident == "RouteMethod")) => {}
+            _ if self.dialect == Dialect::Poem && matches!(current, Expr::Path(_)) => {
+                // `.at("/x", handler)`: a Poem endpoint given directly answers every method.
+                let made = self.make_draft(ctx, "ANY".into(), Some(current));
+                drafts.push(made);
+            }
             _ => {
                 let made = self.make_draft(ctx, "ANY".into(), None);
                 drafts.push(made);
@@ -545,7 +688,7 @@ impl Extractor<'_> {
             } else if name == "on" {
                 let made = self.make_draft(ctx, call.args.first().map_or("ANY".into(), filter_method), call.args.iter().nth(1));
                 drafts.push(made);
-            } else if name == "layer" || name == "route_layer" {
+            } else if self.operation(&name).as_deref() == Some("layer") {
                 if let Some(layer) = call.args.first() {
                     let evidence = self.layer_evidence(layer, ctx, line);
                     for d in &mut drafts {
@@ -593,6 +736,10 @@ impl Extractor<'_> {
     /// without the matching credential, so it gates every route it wraps. Recognised only through
     /// the resolved `tower_http` import; `::custom(..)` and in-crate look-alikes are not.
     fn is_verified_authentication_layer(&self, layer: &Expr, ctx: &Ctx) -> bool {
+        // An in-crate middleware (or `from_fn(auth)`) that forwards only past an Unauthorized rejection.
+        if self.index.is_gating_middleware(&ctx.crate_key, &ctx.module, layer) {
+            return true;
+        }
         let mut root = layer;
         while let Expr::MethodCall(call) = root {
             root = &call.receiver;
@@ -611,15 +758,31 @@ impl Extractor<'_> {
     }
 
     fn route(&mut self, draft: Draft, application: &str) -> Route {
-        let (definition, resolution) = match &draft.target {
-            Some(target) => {
+        let local = match &draft.target {
+            Some(HandlerTarget::Path { segments, .. }) if segments.len() == 1 => draft.ctx.locals.get(&segments[0]).cloned(),
+            _ => None,
+        };
+        let (definition, resolution) = match (&draft.target, &local) {
+            (_, Some(_)) => (None, Some(HandlerResolution::Local)),
+            (Some(target), None) => {
                 let (definition, resolution) = self.index.resolve_handler(&draft.ctx.crate_key, &draft.ctx.module, target);
                 (definition, Some(resolution))
             }
-            None => (None, None),
+            (None, None) => (None, None),
         };
         let handler = draft.target.as_ref().and_then(HandlerTarget::name);
-        let mut authorization: Vec<AuthEvidence> = definition.map_or_else(Vec::new, |d| d.evidence.clone());
+        let mut authorization: Vec<AuthEvidence> = match (&local, definition) {
+            (Some(item), _) => {
+                let mut evidence = handler_evidence(&draft.ctx.file, item);
+                evidence.extend(rocket::attribute_guards(self.index, &(draft.ctx.crate_key.clone(), draft.ctx.module.clone()), &item.attrs, &draft.ctx.file, &item.sig.ident.to_string()));
+                evidence
+            }
+            (None, Some(d)) => d.evidence.clone(),
+            (None, None) => Vec::new(),
+        };
+        if let (None, Some(d)) = (&local, definition) {
+            authorization.extend(rocket::attribute_guards(self.index, &(d.crate_key.clone(), d.module.clone()), &d.function.attrs, &d.file, &d.name));
+        }
         for mut layer in draft.layers {
             layer.handler = handler.clone();
             if !authorization.contains(&layer) {
