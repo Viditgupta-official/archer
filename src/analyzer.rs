@@ -29,6 +29,8 @@ mod middleware_resolution_tests;
 mod policy_drift;
 #[cfg(test)]
 mod policy_drift_tests;
+#[cfg(test)]
+mod framework_selection_tests;
 mod axum;
 #[cfg(test)]
 mod axum_tests;
@@ -450,8 +452,90 @@ pub struct HandlerResolutionEvidence {
     pub confidence: String,
 }
 
+/// A web framework whose routes the engine can extract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub enum Framework {
+    #[serde(rename = "actix-web")]
+    ActixWeb,
+    #[serde(rename = "axum")]
+    Axum,
+    #[serde(rename = "rocket")]
+    Rocket,
+    #[serde(rename = "poem")]
+    Poem,
+}
+
+impl Framework {
+    pub const ALL: [Framework; 4] = [Framework::ActixWeb, Framework::Axum, Framework::Rocket, Framework::Poem];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ActixWeb => "actix-web",
+            Self::Axum => "axum",
+            Self::Rocket => "rocket",
+            Self::Poem => "poem",
+        }
+    }
+
+    /// Accepts the crate name or the common short spelling (`actix`, `actix_web`).
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "actix-web" | "actix" => Some(Self::ActixWeb),
+            "axum" => Some(Self::Axum),
+            "rocket" => Some(Self::Rocket),
+            "poem" => Some(Self::Poem),
+            _ => None,
+        }
+    }
+
+    /// Parses a comma-separated list such as `axum,poem`. Empty entries are ignored.
+    pub fn parse_list(list: &str) -> std::result::Result<Vec<Self>, String> {
+        let mut found = Vec::new();
+        for entry in list.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+            let framework = Self::parse(entry).ok_or_else(|| {
+                format!(
+                    "unknown framework `{entry}`; supported: {}",
+                    Self::ALL.iter().map(|f| f.name()).collect::<Vec<_>>().join(", ")
+                )
+            })?;
+            if !found.contains(&framework) {
+                found.push(framework);
+            }
+        }
+        Ok(found)
+    }
+}
+
+/// Options for one analysis. By default every supported framework is analysed, and each file is
+/// read by the extractor of the framework it uses. A caller can restrict the run to some
+/// frameworks; files of an unselected framework then produce no routes (they are never
+/// reinterpreted as another framework's).
+#[derive(Debug, Clone, Default)]
+pub struct AnalysisOptions {
+    /// `None` analyses every supported framework (automatic detection per file).
+    pub frameworks: Option<Vec<Framework>>,
+}
+
+impl AnalysisOptions {
+    pub fn only(frameworks: Vec<Framework>) -> Self {
+        Self { frameworks: Some(frameworks) }
+    }
+
+    fn enabled(&self, framework: Framework) -> bool {
+        self.frameworks.as_ref().is_none_or(|selected| selected.contains(&framework))
+    }
+
+    fn analysed(&self) -> Vec<&'static str> {
+        Framework::ALL.iter().copied().filter(|f| self.enabled(*f)).map(Framework::name).collect()
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct Report {
+    /// The frameworks this run extracted routes for, and whether that was every supported one
+    /// (`"auto"`) or a selection the caller made (`"manual"`).
+    pub frameworks_analyzed: Vec<&'static str>,
+    pub frameworks_mode: &'static str,
     #[serde(skip_serializing)]
     pub local_rejections: Vec<security::LocalRejection>,
     pub candidate_relationships: Vec<policy_drift::Relationship>,
@@ -3466,6 +3550,10 @@ fn comparison_key(route: &RouteReference) -> String {
 }
 
 pub fn analyze_repository(root: &Path) -> Result<Report> {
+    analyze_repository_with(root, &AnalysisOptions::default())
+}
+
+pub fn analyze_repository_with(root: &Path, options: &AnalysisOptions) -> Result<Report> {
     let mut files_scanned = 0;
     let mut parse_errors = Vec::new();
     let mut routes = Vec::new();
@@ -3533,7 +3621,7 @@ pub fn analyze_repository(root: &Path) -> Result<Report> {
     for (_, file_path, syntax) in &parsed_files {
         // Both skip files the Actix visitor would misread: it matches `.route(..)` by name, and a bare
         // `#[get(..)]` (Rocket's `#[macro_use] extern crate rocket;` style) as an Actix attribute route.
-        if axum::is_axum_only(syntax) || rocket::is_rocket_only(syntax) {
+        if axum::is_axum_only(syntax) || rocket::is_rocket_only(syntax) || !options.enabled(Framework::ActixWeb) {
             continue;
         }
         let mut visitor = RouteVisitor::new(file_path.clone(), &index);
@@ -3552,17 +3640,23 @@ pub fn analyze_repository(root: &Path) -> Result<Report> {
     registration::merge_mounts(&mut routes, mounted_routes);
     // Axum routers are values built by builder chains, so they are evaluated separately from Actix
     // registrations and feed the same route model.
-    let axum = axum::extract(&parsed_files, &index);
-    routes.extend(axum.routes);
-    diagnostics.extend(axum.diagnostics);
+    if options.enabled(Framework::Axum) {
+        let axum = axum::extract(&parsed_files, &index);
+        routes.extend(axum.routes);
+        diagnostics.extend(axum.diagnostics);
+    }
     // Poem builds routers like Axum does and shares the evaluator.
-    let poem = axum::extract_poem(&parsed_files, &index);
-    routes.extend(poem.routes);
-    diagnostics.extend(poem.diagnostics);
+    if options.enabled(Framework::Poem) {
+        let poem = axum::extract_poem(&parsed_files, &index);
+        routes.extend(poem.routes);
+        diagnostics.extend(poem.diagnostics);
+    }
     // Rocket routes are attributes joined to `mount(..)` calls; see rocket.rs.
-    let rocket = rocket::extract(&parsed_files, &index);
-    routes.extend(rocket.routes);
-    diagnostics.extend(rocket.diagnostics);
+    if options.enabled(Framework::Rocket) {
+        let rocket = rocket::extract(&parsed_files, &index);
+        routes.extend(rocket.routes);
+        diagnostics.extend(rocket.diagnostics);
+    }
     let security_assessments = security::assess(&mut routes, &parsed_files, &index);
     let (candidate_relationships, resource_evidence) =
         policy_drift::discover(root, &routes, &index);
@@ -3685,6 +3779,8 @@ pub fn analyze_repository(root: &Path) -> Result<Report> {
     let review_observations = policy_drift::reviews(&peer_groups, &security_assessments, &finding_details);
     let check_comparisons = security::check_contrasts(&routes, &candidate_relationships, &security_assessments, &index);
     Ok(Report {
+        frameworks_analyzed: options.analysed(),
+        frameworks_mode: if options.frameworks.is_some() { "manual" } else { "auto" },
         check_comparisons,
         review_observations,
         local_rejections,
