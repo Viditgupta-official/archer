@@ -32,6 +32,8 @@ mod policy_drift_tests;
 mod axum;
 #[cfg(test)]
 mod axum_tests;
+#[cfg(test)]
+mod poem_tests;
 mod rocket;
 #[cfg(test)]
 mod rocket_tests;
@@ -1543,7 +1545,35 @@ impl HandlerIndex {
     fn is_nonsecurity_factory(&self, crate_key: &Path, module: &[String], expr: &Expr) -> bool {
         self.is_external_nonsecurity_middleware(crate_key, module, expr)
             || self.is_nonrejecting_middleware(crate_key, module, expr)
+            || self.from_fn_definition(crate_key, module, expr).is_some_and(|d| security::block_cannot_reject(&d.function.block, &["run"]))
             || self.is_nonsecurity_function_factory(crate_key, module, expr)
+    }
+
+    /// An in-crate middleware that gates its callers: the request is forwarded only past an
+    /// Unauthorized-class rejection (see `security::block_gates_callers`). Covers `impl Transform`/
+    /// `Service`, Poem's `impl Middleware`/`Endpoint`, and Axum's `from_fn(auth)`.
+    fn is_gating_middleware(&self, crate_key: &Path, module: &[String], expr: &Expr) -> bool {
+        self.middleware_call(crate_key, module, expr).is_some_and(|call| security::block_gates_callers(&call.block, &["call"]))
+            || self.from_fn_definition(crate_key, module, expr).is_some_and(|d| security::block_gates_callers(&d.function.block, &["run"]))
+    }
+
+    /// `axum::middleware::from_fn(f)` / `from_fn_with_state(state, f)` with `f` an in-crate function,
+    /// recognised only through the resolved import.
+    fn from_fn_definition(&self, crate_key: &Path, module: &[String], expr: &Expr) -> Option<&HandlerDefinition> {
+        let Expr::Call(call) = expr else { return None };
+        let Expr::Path(func) = &*call.func else { return None };
+        let context = (crate_key.to_path_buf(), module.to_vec());
+        let argument = match security::external_path(self, &context, &func.path, 0).as_deref() {
+            Some("axum::middleware::from_fn") => call.args.first()?,
+            Some("axum::middleware::from_fn_with_state") => call.args.iter().nth(1)?,
+            _ => return None,
+        };
+        let Expr::Path(target) = argument else { return None };
+        let target = HandlerTarget::Path {
+            segments: target.path.segments.iter().map(|s| s.ident.to_string()).collect(),
+            leading_colon: target.path.leading_colon.is_some(),
+        };
+        self.resolve_handler(crate_key, module, &target).0
     }
 
     /// `SessionMiddleware::builder(..)..build()` and similar, where the type is imported from a
@@ -1553,12 +1583,18 @@ impl HandlerIndex {
         while let Expr::MethodCall(call) = root {
             root = &call.receiver;
         }
-        let Expr::Call(call) = root else { return false };
-        let Expr::Path(func) = &*call.func else { return false };
+        // `.with(Tracing)` names a unit struct directly; otherwise the root is a call.
+        let (mut type_path, constructor) = match root {
+            Expr::Call(call) => match &*call.func {
+                Expr::Path(func) => (func.path.clone(), true),
+                _ => return false,
+            },
+            Expr::Path(path) => (path.path.clone(), false),
+            _ => return false,
+        };
         let context = (crate_key.to_path_buf(), module.to_vec());
         // `Extension(state)` is itself the imported item; `TraceLayer::new()` is a constructor of one.
-        let mut type_path = func.path.clone();
-        if type_path.segments.len() >= 2 {
+        if constructor && type_path.segments.len() >= 2 {
             type_path.segments.pop();
             type_path.segments.pop_punct();
         }
@@ -1570,7 +1606,7 @@ impl HandlerIndex {
     /// impl yields a service whose `call` only forwards to the inner service. Resolution
     /// follows the impls (`impl Transform for T`, its `type Transform = X`, then
     /// `impl Service for X`) and abstains whenever any link is missing or ambiguous.
-    fn is_nonrejecting_middleware(&self, crate_key: &Path, module: &[String], expr: &Expr) -> bool {
+    fn middleware_call(&self, crate_key: &Path, module: &[String], expr: &Expr) -> Option<&syn::ImplItemFn> {
         let mut root = expr;
         while let Expr::MethodCall(call) = root {
             root = &call.receiver;
@@ -1584,12 +1620,12 @@ impl HandlerIndex {
             Expr::Path(p) => Some((&p.path, p.path.segments.len())),
             _ => None,
         };
-        let Some((path, keep)) = type_path else { return false };
+        let Some((path, keep)) = type_path else { return None };
         let target = UsePath {
             segments: path.segments.iter().take(keep).map(|s| s.ident.to_string()).collect(),
             leading_colon: path.leading_colon.is_some(),
         };
-        let Some(middleware) = self.resolve_module(crate_key, module, &target, 0) else { return false };
+        let Some(middleware) = self.resolve_module(crate_key, module, &target, 0) else { return None };
         let self_key = |lexical: &ModuleKey, ty: &syn::Type| -> Option<ModuleKey> {
             let syn::Type::Path(p) = ty else { return None };
             let path = UsePath {
@@ -1598,37 +1634,42 @@ impl HandlerIndex {
             };
             self.resolve_module(&lexical.0, &lexical.1, &path, 0)
         };
-        let trait_is = |item: &syn::ItemImpl, name: &str| {
-            item.trait_.as_ref().and_then(|(p, _)| p.segments.last()).is_some_and(|s| s.ident == name)
+        let trait_is = |item: &syn::ItemImpl, names: &[&str]| {
+            item.trait_.as_ref().and_then(|(p, _)| p.segments.last()).is_some_and(|s| names.iter().any(|n| s.ident == n))
         };
         let transforms: Vec<_> = self
             .pending_impls
             .iter()
-            .filter(|(_, lexical, item)| trait_is(item, "Transform") && self_key(lexical, &item.self_ty).as_ref() == Some(&middleware))
+            .filter(|(_, lexical, item)| trait_is(item, &["Transform", "Middleware"]) && self_key(lexical, &item.self_ty).as_ref() == Some(&middleware))
             .collect();
-        let [(_, lexical, transform)] = transforms.as_slice() else { return false };
+        let [(_, lexical, transform)] = transforms.as_slice() else { return None };
         let service_types: Vec<&syn::Type> = transform
             .items
             .iter()
             .filter_map(|member| match member {
-                syn::ImplItem::Type(t) if t.ident == "Transform" => Some(&t.ty),
+                syn::ImplItem::Type(t) if t.ident == "Transform" || t.ident == "Output" => Some(&t.ty),
                 _ => None,
             })
             .collect();
-        let [service_type] = service_types.as_slice() else { return false };
-        let Some(service) = self_key(lexical, service_type) else { return false };
+        let [service_type] = service_types.as_slice() else { return None };
+        let Some(service) = self_key(lexical, service_type) else { return None };
         let calls: Vec<&syn::ImplItemFn> = self
             .pending_impls
             .iter()
-            .filter(|(_, lexical, item)| trait_is(item, "Service") && self_key(lexical, &item.self_ty).as_ref() == Some(&service))
+            .filter(|(_, lexical, item)| trait_is(item, &["Service", "Endpoint"]) && self_key(lexical, &item.self_ty).as_ref() == Some(&service))
             .flat_map(|(_, _, item)| item.items.iter())
             .filter_map(|member| match member {
                 syn::ImplItem::Fn(f) if f.sig.ident == "call" => Some(f),
                 _ => None,
             })
             .collect();
-        let [call] = calls.as_slice() else { return false };
-        security::call_cannot_reject(call)
+        let [call] = calls.as_slice() else { return None };
+        Some(call)
+    }
+
+    /// An in-crate middleware whose service's `call` only forwards to the inner service.
+    fn is_nonrejecting_middleware(&self, crate_key: &Path, module: &[String], expr: &Expr) -> bool {
+        self.middleware_call(crate_key, module, expr).is_some_and(security::call_cannot_reject)
     }
 
     fn is_nonsecurity_function_factory(&self, crate_key: &Path, module: &[String], expr: &Expr) -> bool {
@@ -3514,6 +3555,10 @@ pub fn analyze_repository(root: &Path) -> Result<Report> {
     let axum = axum::extract(&parsed_files, &index);
     routes.extend(axum.routes);
     diagnostics.extend(axum.diagnostics);
+    // Poem builds routers like Axum does and shares the evaluator.
+    let poem = axum::extract_poem(&parsed_files, &index);
+    routes.extend(poem.routes);
+    diagnostics.extend(poem.diagnostics);
     // Rocket routes are attributes joined to `mount(..)` calls; see rocket.rs.
     let rocket = rocket::extract(&parsed_files, &index);
     routes.extend(rocket.routes);
