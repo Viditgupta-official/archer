@@ -32,6 +32,9 @@ mod policy_drift_tests;
 mod axum;
 #[cfg(test)]
 mod axum_tests;
+mod rocket;
+#[cfg(test)]
+mod rocket_tests;
 mod registration;
 #[cfg(test)]
 mod registration_security_tests;
@@ -3444,6 +3447,7 @@ pub fn analyze_repository(root: &Path) -> Result<Report> {
     rust_files.sort();
 
     let mut parsed_files = Vec::new();
+    let mut declarations = Vec::new();
     for file_path in rust_files {
         let source = fs::read_to_string(&file_path)
             .with_context(|| format!("failed to read {}", file_path.display()))?;
@@ -3456,9 +3460,15 @@ pub fn analyze_repository(root: &Path) -> Result<Report> {
                 continue;
             }
         };
+        declarations.push((file_path.clone(), registration::module_declarations(&file_path, &syntax.items)));
         registration::strip_test_items(&mut syntax.items);
         parsed_files.push((module_location(root, &file_path), file_path, syntax));
     }
+
+    // `#[cfg(test)] mod tests;` pulls in a whole file that is only compiled for tests. Its routers
+    // and handlers are not part of the application, and would read as unmounted routes.
+    let test_only = registration::test_only_files(&declarations);
+    parsed_files.retain(|(_, path, _)| !test_only.contains(path));
 
     // Index every handler definition before extracting routes so that route
     // registrations can resolve handlers defined in other files.
@@ -3480,7 +3490,9 @@ pub fn analyze_repository(root: &Path) -> Result<Report> {
     index.attach_diesel_tables();
     let mut mounted_routes = Vec::new();
     for (_, file_path, syntax) in &parsed_files {
-        if axum::is_axum_only(syntax) {
+        // Both skip files the Actix visitor would misread: it matches `.route(..)` by name, and a bare
+        // `#[get(..)]` (Rocket's `#[macro_use] extern crate rocket;` style) as an Actix attribute route.
+        if axum::is_axum_only(syntax) || rocket::is_rocket_only(syntax) {
             continue;
         }
         let mut visitor = RouteVisitor::new(file_path.clone(), &index);
@@ -3502,6 +3514,10 @@ pub fn analyze_repository(root: &Path) -> Result<Report> {
     let axum = axum::extract(&parsed_files, &index);
     routes.extend(axum.routes);
     diagnostics.extend(axum.diagnostics);
+    // Rocket routes are attributes joined to `mount(..)` calls; see rocket.rs.
+    let rocket = rocket::extract(&parsed_files, &index);
+    routes.extend(rocket.routes);
+    diagnostics.extend(rocket.diagnostics);
     let security_assessments = security::assess(&mut routes, &parsed_files, &index);
     let (candidate_relationships, resource_evidence) =
         policy_drift::discover(root, &routes, &index);

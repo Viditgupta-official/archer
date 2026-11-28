@@ -895,6 +895,105 @@ fn only_tail_succeeds(block: &Block) -> bool {
     exits.0 && matches!(block.stmts.last(), Some(Stmt::Expr(tail, None)) if is_ok_call(tail))
 }
 
+/// Classifies how a Rocket request guard ends. Every exit of `from_request` is an `Outcome`: a
+/// success, or a rejection (`Error`, `Failure` or `Forward`). A guard is a gate when each exit is
+/// one of those and at least one rejection carries an Unauthorized-class status; `x.or_forward(
+/// Status::Unauthorized)` is a success when `x` is present and that rejection otherwise.
+fn rocket_gate(block: &Block, file: &Path, line: usize) -> Option<ExtractorGate> {
+    #[derive(Default)]
+    struct Exits {
+        success: bool,
+        auth_rejection: bool,
+        other_rejection: bool,
+        unknown: bool,
+    }
+    fn outcome(expr: &Expr, exits: &mut Exits) {
+        match expr {
+            Expr::Paren(inner) => outcome(&inner.expr, exits),
+            Expr::Group(inner) => outcome(&inner.expr, exits),
+            Expr::Block(block) => block_tail(&block.block, exits),
+            Expr::Return(ret) => match ret.expr.as_deref() {
+                Some(inner) => outcome(inner, exits),
+                None => exits.unknown = true,
+            },
+            Expr::Match(m) => m.arms.iter().for_each(|arm| outcome(&arm.body, exits)),
+            Expr::If(node) => {
+                block_tail(&node.then_branch, exits);
+                match &node.else_branch {
+                    Some((_, other)) => outcome(other, exits),
+                    None => exits.unknown = true,
+                }
+            }
+            Expr::Call(call) => {
+                let name = match &*call.func {
+                    Expr::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),
+                    _ => None,
+                };
+                match name.as_deref() {
+                    Some("Success") => exits.success = true,
+                    Some("Forward" | "Error" | "Failure") => {
+                        if mentions_rejection(&call.args) {
+                            exits.auth_rejection = true;
+                        } else {
+                            exits.other_rejection = true;
+                        }
+                    }
+                    _ => exits.unknown = true,
+                }
+            }
+            Expr::MethodCall(call) if ["or_forward", "or_error", "or_failure"].contains(&call.method.to_string().as_str()) => {
+                exits.success = true;
+                if mentions_rejection(&call.args) {
+                    exits.auth_rejection = true;
+                } else {
+                    exits.other_rejection = true;
+                }
+            }
+            _ => exits.unknown = true,
+        }
+    }
+    fn block_tail(block: &Block, exits: &mut Exits) {
+        match block.stmts.last() {
+            Some(Stmt::Expr(tail, None)) => outcome(tail, exits),
+            Some(Stmt::Expr(Expr::Return(_), Some(_))) => {
+                if let Some(Stmt::Expr(tail, _)) = block.stmts.last() {
+                    outcome(tail, exits);
+                }
+            }
+            _ => exits.unknown = true,
+        }
+    }
+    // Early `return`s anywhere (closures excluded) are exits too; an unknown macro may expand to one.
+    struct Early<'a>(&'a mut Exits);
+    impl<'ast> Visit<'ast> for Early<'_> {
+        fn visit_expr_return(&mut self, node: &'ast syn::ExprReturn) {
+            match node.expr.as_deref() {
+                Some(inner) => outcome(inner, self.0),
+                None => self.0.unknown = true,
+            }
+        }
+        fn visit_expr_closure(&mut self, _: &'ast ExprClosure) {}
+        fn visit_item_fn(&mut self, _: &'ast ItemFn) {}
+        fn visit_macro(&mut self, node: &'ast syn::Macro) {
+            let name = node.path.segments.last().map(|s| s.ident.to_string()).unwrap_or_default();
+            if !["try_outcome", "format", "debug", "info", "warn", "trace", "error", "vec", "matches"].contains(&name.as_str()) {
+                self.0.unknown = true;
+            }
+        }
+    }
+    let mut exits = Exits::default();
+    block_tail(block, &mut exits);
+    Early(&mut exits).visit_block(block);
+    if !mentions_rejection(block) {
+        return None;
+    }
+    if !exits.unknown && exits.success && exits.auth_rejection {
+        Some(ExtractorGate::Required(file.to_path_buf(), line))
+    } else {
+        Some(ExtractorGate::Possible(file.to_path_buf(), line))
+    }
+}
+
 /// Inspects the one `impl FromRequest for owner` and classifies how its async future rejects.
 /// Abstains (None) when there is no such impl, several, a different shape, or no rejection at all.
 pub(super) fn async_extractor_gate(index: &HandlerIndex, owner: &ModuleKey) -> Option<ExtractorGate> {
@@ -915,12 +1014,16 @@ pub(super) fn async_extractor_gate(index: &HandlerIndex, owner: &ModuleKey) -> O
         return None;
     }
     let (path, _) = item.trait_.as_ref()?;
-    let axum = extractor_trait(external_path(index, &matched_context, path, 0).as_deref())?;
+    let framework = extractor_trait(external_path(index, &matched_context, path, 0).as_deref())?;
+    let axum = framework == Framework::Axum;
     let method = item.items.iter().find_map(|member| match member {
         syn::ImplItem::Fn(m) if m.sig.ident == "from_request" || (axum && m.sig.ident == "from_request_parts") => Some(m),
         _ => None,
     })?;
     let line = method.sig.ident.span().start().line;
+    if framework == Framework::Rocket {
+        return rocket_gate(&method.block, file, line);
+    }
     let block: &Block = if axum {
         // Axum extractors are plain `async fn`s: the body is the future.
         method.sig.asyncness.as_ref()?;
@@ -951,11 +1054,19 @@ pub(super) fn async_extractor_gate(index: &HandlerIndex, owner: &ModuleKey) -> O
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Framework {
+    Actix,
+    Axum,
+    Rocket,
+}
+
 /// The request-extractor traits of the supported frameworks, by resolved path.
-fn extractor_trait(resolved: Option<&str>) -> Option<bool> {
+fn extractor_trait(resolved: Option<&str>) -> Option<Framework> {
     match resolved? {
-        "actix_web::FromRequest" => Some(false),
-        "axum::extract::FromRequestParts" | "axum::extract::FromRequest" | "axum_core::extract::FromRequestParts" | "axum_core::extract::FromRequest" => Some(true),
+        "actix_web::FromRequest" => Some(Framework::Actix),
+        "axum::extract::FromRequestParts" | "axum::extract::FromRequest" | "axum_core::extract::FromRequestParts" | "axum_core::extract::FromRequest" => Some(Framework::Axum),
+        "rocket::request::FromRequest" => Some(Framework::Rocket),
         _ => None,
     }
 }
@@ -1657,6 +1768,19 @@ pub(super) fn assess(
             }
         }
         for evidence in &mut route.authorization {
+            if evidence.mechanism == "AttributeGuard" {
+                // `#[protect("A", "B")]` from the *-grants library family: the macro answers 403 to a
+                // caller lacking the authorities, so it gates the handler; what grants them is not modeled.
+                let values: Vec<String> = evidence.symbol.as_deref().unwrap_or("").split(", ").map(str::to_owned).collect();
+                requirements.push(Requirement {
+                    dimension: if evidence.kind == AuthEvidenceKind::RoleCheck { "roles" } else { "permissions" }.into(),
+                    values, mechanism: "attribute".into(),
+                    enforcement: Enforcement::Observed, confidence: AuthStrength::Medium,
+                    file: evidence.file.clone(), line: evidence.line, symbol: evidence.symbol.clone().unwrap_or_default(),
+                    explanation: "Library attribute macro rejects callers lacking these authorities before the handler runs; how authorities are granted is not modeled".into(),
+                });
+                continue;
+            }
             if evidence.mechanism == "VerifiedAuthenticationLayer" {
                 requirements.push(Requirement {
                     dimension: "authentication".into(), values: vec!["authenticated identity".into()], mechanism: "middleware".into(),
